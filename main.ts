@@ -6,6 +6,8 @@
 // already exhausted (15-minute return under 80 bps), adds into a winner while
 // it keeps grinding, and gets out on a trailing stop, on the 60-minute trend
 // turning down, after 3 hours, or at the end of the active session (21:00 UTC).
+// A 10% drawdown guard on the equity peak pauses fresh entries (pyramids and
+// exits unaffected) until equity recovers to within 10% of its peak.
 // It trades only 08:00-21:00 UTC, when the pools are actually moving, and sits
 // in cash overnight, when 1-minute noise dominates and fees eat any edge.
 //
@@ -36,6 +38,11 @@ const PYR_GAP_BARS = 30;
 // --- sizing and exits
 const SIZE_BPS = 2000; // of equity per fresh entry
 const MAX_POSITIONS = 4;
+// --- drawdown guard: 10% below the equity peak, stop opening fresh entries
+// (pyramids and exits unaffected). Peak and equity come from the harness
+// state each batch, so this is a pure function of the bars — still fully
+// deterministic, no clock/env/randomness.
+const DD_GUARD_BP = 1000; // 10% below the equity peak
 const TRAIL_BP = 200; // trailing stop: bps below the position's peak value
 const EXIT_R60_BP = -30; // 60-min trend turned down
 const MAX_HOLD_BARS = 180; // 3 hours, then out
@@ -58,6 +65,8 @@ const lastExitSeq = new Map<string, number>();
 const pyrCount = new Map<string, number>();
 /** Batch seq of the last pyramid add, by symbol. */
 const pyrLastSeq = new Map<string, number>();
+/** Equity peak (quote units) for the drawdown guard on fresh entries. */
+let equityPeak = 0n;
 
 /** Log return of `symbol` over `look` bars ending at batch `seq`, in bps; null without both closes. */
 function retBps(symbol: string, seq: number, look: number): number | null {
@@ -90,6 +99,12 @@ await runBars({
     const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
     const orders: OrderInput[] = [];
     const selling = new Set<string>();
+
+    // --- drawdown guard: track the equity peak; more than 10% below it,
+    // skip fresh entries this batch (pyramids and exits are unaffected).
+    if (state.equity > equityPeak) equityPeak = state.equity;
+    const ddBp = equityPeak > 0n ? Number(((equityPeak - state.equity) * 10000n) / equityPeak) : 0;
+    const entriesBlocked = ddBp > DD_GUARD_BP;
 
     // --- exits: trailing stop, 60-min trend down, max hold, or session over.
     for (const { symbol } of state.hello.symbols) {
@@ -133,7 +148,8 @@ await runBars({
     }
 
     // --- fresh entries: strongest 15-min movers first, up to the position cap.
-    if (heldCount < MAX_POSITIONS) {
+    // Skipped entirely while the drawdown guard is tripped.
+    if (heldCount < MAX_POSITIONS && !entriesBlocked) {
       const candidates: { symbol: string; r15: number }[] = [];
       for (const { symbol } of state.hello.symbols) {
         if (state.positions.has(symbol) || selling.has(symbol)) continue;
